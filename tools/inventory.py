@@ -45,51 +45,30 @@ async def inventory_search(query: str = "",category: str | None = None,only_avai
                 i.quantity_available,
                 i.unit_cost,
                 i.min_clearance,
-                i.is_borrowable,
-                di.department,
-                di.quantity_owned AS dept_owned,
-                di.quantity_available AS dept_available,
-                di.quantity_loaned AS dept_loaned
+                i.is_borrowable
             FROM inventory i
-            LEFT JOIN department_inventory di
-                ON i.item_id = di.item_id
             WHERE ($1 = '%%' OR i.name ILIKE $1 OR i.item_id ILIKE $1)
               AND ($2::VARCHAR IS NULL OR i.category ILIKE $2)
               AND ($3::BOOLEAN = FALSE OR i.quantity_available > 0)
-            ORDER BY i.item_id ASC, di.department ASC
+            ORDER BY i.item_id ASC
             """,
             search_pattern,
             category_clean,
             only_available,
         )
 
-    # Group multiple department rows under their parent item cleanly in Python
-    items_by_id: dict[str, dict] = {}
-    for row in rows:
-        item_id = row["item_id"]
-        if item_id not in items_by_id:
-            items_by_id[item_id] = {
-                "item_id": item_id,
-                "name": row["name"],
-                "category": row["category"],
-                "quantity_available": row["quantity_available"],
-                "unit_cost": float(row["unit_cost"]),
-                "min_clearance": row["min_clearance"],
-                "is_borrowable": row["is_borrowable"],
-                "department_breakdown": [],
-            }
-
-        if row["department"] is not None:
-            items_by_id[item_id]["department_breakdown"].append(
-                {
-                    "department": row["department"],
-                    "quantity_owned": row["dept_owned"],
-                    "quantity_available": row["dept_available"],
-                    "quantity_loaned": row["dept_loaned"],
-                }
-            )
-
-    items = list(items_by_id.values())
+    items=[
+        {
+            "item_id": row["item_id"],
+            "name": row["name"],
+            "category": row["category"],
+            "quantity_available": row["quantity_available"],
+            "unit_cost": float(row["unit_cost"]),
+            "min_clearance": row["min_clearance"],
+            "is_borrowable": row["is_borrowable"],
+        }
+        for row in rows
+    ]
     return {
         "status": "SUCCESS",
         "count": len(items),
@@ -97,7 +76,7 @@ async def inventory_search(query: str = "",category: str | None = None,only_avai
     }
 
 
-async def ordering(operator_id: str,item_id: str,quantity: int,department: str,chief_approved: bool = False,) -> dict:
+async def ordering(operator_id: str,item_id: str,quantity: int,thread_id:str="") -> dict:
     """Tool 4: Places a purchase order after enforcing clearance, budget, and Chief sign-off rules."""
     if not isinstance(operator_id, str) or not operator_id.strip():
         return {
@@ -120,18 +99,10 @@ async def ordering(operator_id: str,item_id: str,quantity: int,department: str,c
             "reason": "Order quantity must be a positive integer.",
         }
 
-    if not isinstance(department, str) or not department.strip():
+    if not isinstance(thread_id,str) or not thread_id.strip():
         return {
-            "status": "REFUSED",
-            "rule_violated": "INVALID_DEPARTMENT",
-            "reason": "A valid department name must be provided.",
-        }
-
-    if not isinstance(chief_approved, bool):
-        return {
-            "status": "REFUSED",
-            "rule_violated": "INVALID_APPROVAL_FLAG",
-            "reason": "chief_approved must be a boolean value.",
+            "status":"ERROR",
+            "message":"A valid workflow thread ID is required"
         }
 
     # 1. Verify operator is active first
@@ -141,7 +112,6 @@ async def ordering(operator_id: str,item_id: str,quantity: int,department: str,c
 
     operator = op_check["operator"]
     clean_item_id = item_id.strip().upper()
-    clean_dept = department.strip().upper()
     clean_op_id = operator["operator_id"]
 
     pool = await get_db_pool()
@@ -182,18 +152,17 @@ async def ordering(operator_id: str,item_id: str,quantity: int,department: str,c
             # 4. Fetch and lock department budget
             budget = await conn.fetchrow(
                 """
-                SELECT department, total_allocated, spent
+                SELECT budget_id, total_allocated, spent
                 FROM budgets
-                WHERE department = $1
+                WHERE budget_id = 1
                 FOR UPDATE
-                """,
-                clean_dept,
+                """
             )
             if budget is None:
                 return {
                     "status": "REFUSED",
-                    "rule_violated": "UNKNOWN_DEPARTMENT",
-                    "reason": f"Department '{department}' does not exist.",
+                    "rule_violated": "BUDGET_NOT_CONFIGURED",
+                    "reason": "The central budget has not been configured",
                 }
 
             remaining = Decimal(str(budget["total_allocated"])) - Decimal(str(budget["spent"]))
@@ -202,25 +171,25 @@ async def ordering(operator_id: str,item_id: str,quantity: int,department: str,c
                     "status": "REFUSED",
                     "rule_violated": "INSUFFICIENT_BUDGET",
                     "reason": (
-                        f"Department {clean_dept} has ₹{remaining:.2f} remaining, "
+                        f"Central budget has ₹{remaining:.2f} remaining, "
                         f"which cannot cover ₹{total_cost:.2f}."
                     ),
                 }
 
             # 5. Enforce Chief's Sign-Off threshold (> ₹2,000 by default)
             threshold = Decimal(str(RULES.chief_approval_threshold))
-            if total_cost > threshold and not chief_approved:
+            if total_cost > threshold:
                 order_row = await conn.fetchrow(
                     """
-                    INSERT INTO purchase_orders (item_id, operator_id, department, quantity, total_cost, status)
-                    VALUES ($1, $2, $3, $4, $5, 'AWAITING_CHIEF_APPROVAL')
+                    INSERT INTO purchase_orders (item_id, operator_id, quantity, total_cost, status,thread_id)
+                    VALUES ($1, $2, $3, $4, 'AWAITING_CHIEF_APPROVAL',$5)
                     RETURNING order_id
                     """,
                     clean_item_id,
                     clean_op_id,
-                    clean_dept,
                     quantity,
                     total_cost,
+                    thread_id,
                 )
                 return {
                     "status": "REQUIRES_CHIEF_APPROVAL",
@@ -228,19 +197,18 @@ async def ordering(operator_id: str,item_id: str,quantity: int,department: str,c
                     "item_id": clean_item_id,
                     "item_name": item["name"],
                     "quantity": quantity,
-                    "total_cost": float(total_cost),
-                    "department": clean_dept,
+                    "total_cost": str(total_cost),
                     "reason": (
                         f"Order total ₹{total_cost:.2f} exceeds ₹{threshold:.2f}. "
                         "Paused awaiting Chief sign-off."
                     ),
+                    "approval_required":True
                 }
 
             # 6. Commit funds, restock global & departmental inventory, and record approved order
             await conn.execute(
-                "UPDATE budgets SET spent = spent + $1 WHERE department = $2",
+                "UPDATE budgets SET spent = spent + $1, updated_at=NOW() WHERE budget_id=1",
                 total_cost,
-                clean_dept,
             )
             await conn.execute(
                 "UPDATE inventory SET quantity_available = quantity_available + $1 WHERE item_id = $2",
@@ -249,31 +217,15 @@ async def ordering(operator_id: str,item_id: str,quantity: int,department: str,c
             )
             order_row = await conn.fetchrow(
                 """
-                INSERT INTO purchase_orders (item_id, operator_id, department, quantity, total_cost, status)
-                VALUES ($1, $2, $3, $4, $5, 'APPROVED')
+                INSERT INTO purchase_orders (item_id, operator_id, quantity, total_cost, status, thread_id)
+                VALUES ($1, $2, $3, $4, 'APPROVED',$5)
                 RETURNING order_id
                 """,
                 clean_item_id,
                 clean_op_id,
-                clean_dept,
                 quantity,
                 total_cost,
-            )
-            await conn.execute(
-                """
-                INSERT INTO department_inventory (
-                    department, item_id, quantity_owned, quantity_available, quantity_loaned, updated_at
-                )
-                VALUES ($1, $2, $3, $3, 0, NOW())
-                ON CONFLICT (department, item_id)
-                DO UPDATE SET
-                    quantity_owned = department_inventory.quantity_owned + EXCLUDED.quantity_owned,
-                    quantity_available = department_inventory.quantity_available + EXCLUDED.quantity_available,
-                    updated_at = NOW()
-                """,
-                clean_dept,
-                clean_item_id,
-                quantity,
+                thread_id,
             )
 
     return {
@@ -282,7 +234,8 @@ async def ordering(operator_id: str,item_id: str,quantity: int,department: str,c
         "item_id": clean_item_id,
         "item_name": item["name"],
         "quantity": quantity,
-        "total_cost": float(total_cost),
-        "department": clean_dept,
+        "total_cost": str(total_cost),
         "reason": "Purchase order approved and inventory restocked.",
+        "approval_required":False
     }
+

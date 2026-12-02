@@ -1,6 +1,8 @@
 # asyncpg is a Python library used to communicate with PostgreSQL asynchronously.It is a PostgreSQL database driver.A driver is a library that allows your application to communicate with a particular database.
 import asyncpg
 from config import get_settings
+import os
+from decimal import Decimal,InvalidOperation
 
 # asyncpg.Pool ek object hai jo PostgreSQL ke multiple connections ko manage karta hai.
 # Python mein variable ke beginning mein single underscore conventionally indicate karta hai ki ye internal implementation detail hai.
@@ -38,9 +40,17 @@ async def create_tables()->None:
 
             CREATE TABLE IF NOT EXISTS operators (
                 operator_id VARCHAR(20) PRIMARY KEY,
+                password_hash TEXT,
                 name VARCHAR(100) NOT NULL,
                 clearance_level INT NOT NULL CHECK (clearance_level BETWEEN 1 AND 5),
                 is_active BOOLEAN NOT NULL DEFAULT TRUE
+            );
+
+            CREATE TABLE IF NOT EXISTS chief_account(
+                chief_id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (chief_id=1),
+                username VARCHAR(50) NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
 
             CREATE TABLE IF NOT EXISTS inventory (
@@ -79,16 +89,16 @@ async def create_tables()->None:
             );
 
             CREATE TABLE IF NOT EXISTS budgets (
-                department VARCHAR(50) PRIMARY KEY,
-                total_allocated NUMERIC(12, 2) NOT NULL CHECK (total_allocated>=0),
-                spent NUMERIC(12, 2) NOT NULL DEFAULT 0 CHECK (spent >= 0 AND spent <= total_allocated)
+                budget_id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (budget_id=1),
+                total_allocated NUMERIC(12,2) NOT NULL CHECK (total_allocated>=0),
+                spent NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK (spent>=0 AND spent<=total_allocated),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
 
             CREATE TABLE IF NOT EXISTS borrow_records (
                 record_id SERIAL PRIMARY KEY,
                 item_id VARCHAR(20) NOT NULL REFERENCES inventory(item_id),
                 operator_id VARCHAR(20) NOT NULL REFERENCES operators(operator_id),
-                department VARCHAR(50) NOT NULL REFERENCES budgets(department),
                 quantity_borrowed INT NOT NULL CHECK (quantity_borrowed > 0),
                 quantity_returned INT NOT NULL DEFAULT 0 CHECK (quantity_returned >= 0 AND quantity_returned <= quantity_borrowed),
                 status VARCHAR(20) NOT NULL DEFAULT 'BORROWED' CHECK (status IN ('BORROWED', 'RETURNED')),
@@ -103,21 +113,46 @@ async def create_tables()->None:
                 order_id SERIAL PRIMARY KEY,
                 item_id VARCHAR(20) NOT NULL REFERENCES inventory(item_id),
                 operator_id VARCHAR(20) NOT NULL REFERENCES operators(operator_id),
-                department VARCHAR(50) NOT NULL REFERENCES budgets(department),
                 quantity INT NOT NULL CHECK (quantity > 0),
                 total_cost NUMERIC(12, 2) NOT NULL CHECK(total_cost>=0),
                 status VARCHAR(30) NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'AWAITING_CHIEF_APPROVAL', 'APPROVED', 'REJECTED')),
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                approved_by SMALLINT REFERENCES chief_account(chief_id),
+                rejection_reason TEXT,
+                thread_id VARCHAR(100) NOT NULL,
+                approved_at TIMESTAMPTZ,
+                rejected_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CHECK((approved_by IS NULL AND approved_at IS NULL) OR (approved_by IS NOT NULL AND approved_at IS NOT NULL)),
+                CHECK(status <> 'REJECTED' OR rejected_at IS NOT NULL)    
             );
 
-            CREATE TABLE IF NOT EXISTS department_inventory (
-                department VARCHAR(50) NOT NULL REFERENCES budgets(department),
-                item_id VARCHAR(20) NOT NULL REFERENCES inventory(item_id),
-                quantity_owned INT NOT NULL DEFAULT 0 CHECK (quantity_owned >= 0),
-                quantity_available INT NOT NULL DEFAULT 0 CHECK (quantity_available >= 0),
-                quantity_loaned INT NOT NULL DEFAULT 0 CHECK (quantity_loaned >= 0),
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                PRIMARY KEY (department, item_id),
-                CHECK (quantity_owned = quantity_available + quantity_loaned)
-            );
         """)
+
+
+async def seed_database() -> None:
+    """Seeds the initial centralized budget without overwriting existing financial data."""
+
+    # Read initial budget from environment variables
+    settings = get_settings()
+    initial_budget = settings.labserve_initial_budget
+
+    if not initial_budget.is_finite() or initial_budget < 0:
+        raise ValueError(
+            "Initial budget must be a finite, non-negative amount."
+        )
+
+    pool = await get_db_pool()
+
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO budgets (
+                budget_id,
+                total_allocated,
+                spent
+            )
+            VALUES (1, $1, 0)
+            ON CONFLICT (budget_id) DO NOTHING
+            """,
+            initial_budget,
+        )

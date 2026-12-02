@@ -88,15 +88,9 @@ async def operator_clearance_check(operator_id: str, required_clearance: int = 1
 # - operator_clearance_check() MCP ke through expose hone wala tool hai.
 #jaise database springboot mein repository aur service ko alag rakhte hai repository mein humara SQL se related code hota hai aur service mein uska buisness logic
 
-async def budget_check(department: str, estimated_cost: float) -> dict:
+async def budget_check(estimated_cost: float) -> dict:
     """Tool 2: Checks department budget availability and flags orders exceeding the Chief threshold."""
-    if not isinstance(department, str) or not department.strip():
-        return {
-            "status": "REFUSED",
-            "rule_violated": "INVALID_DEPARTMENT",
-            "reason": "A valid department name must be provided.",
-        }
-    
+
     try:
         cost_decimal = Decimal(str(estimated_cost))
     except (InvalidOperation, ValueError, TypeError):
@@ -117,18 +111,17 @@ async def budget_check(department: str, estimated_cost: float) -> dict:
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """
-            SELECT department, total_allocated, spent
+            SELECT budget_id, total_allocated, spent
             FROM budgets
-            WHERE department = $1
-            """,
-            department.strip().upper(),
+            WHERE budget_id = 1
+            """
         )
 
     if row is None:
         return {
             "status": "REFUSED",
-            "rule_violated": "UNKNOWN_DEPARTMENT",
-            "reason": f"Department '{department}' does not exist.",
+            "rule_violated": "BUDGET_NOT_CONFIGURED",
+            "reason":"The central budget has not been configured",
         }
 
     total_allocated = Decimal(str(row["total_allocated"]))
@@ -140,7 +133,7 @@ async def budget_check(department: str, estimated_cost: float) -> dict:
             "status": "REFUSED",
             "rule_violated": "INSUFFICIENT_BUDGET",
             "reason": (
-                f"Department {row['department']} only has ₹{float(remaining):.2f} remaining, "
+                f"Central budget has only ₹{float(remaining):.2f} remaining, "
                 f"which cannot cover ₹{float(cost_decimal):.2f}."
             ),
             "remaining_budget": float(remaining),
@@ -151,13 +144,13 @@ async def budget_check(department: str, estimated_cost: float) -> dict:
 
     return {
         "status": "REQUIRES_CHIEF_APPROVAL" if requires_chief else "APPROVED",
-        "department": row["department"],
         "estimated_cost": float(cost_decimal),
         "remaining_budget": float(remaining),
         "chief_approval_required": requires_chief,
         "reason": (
-            f"Cost ₹{float(cost_decimal):.2f} exceeds ₹{float(threshold):.2f}; Chief sign-off required."
+            f"Cost ₹{float(cost_decimal):.2f} exceeds ₹{float(threshold):.2f};" 
+            "Chief sign-off required."
             if requires_chief
-            else "Within department budget and standard approval limits."
+            else "Within central budget and standard approval limits."
         ),
     }

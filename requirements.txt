@@ -5,5 +5,7 @@ langchain
 langchain-google-genai
 mcp<2
 asyncpg
+psycopg[binary,pool]
+langgraph-checkpoint-postgres
 pydantic-settings
 python-dotenv

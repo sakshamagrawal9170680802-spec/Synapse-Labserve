@@ -19,13 +19,21 @@ RULES = RulebookConfig()
 
 #here **kwargs shows multiple key:value pair can be accepted by this function
 def update_rules(**changes) -> RulebookConfig:
-    """Safely applies live rule updates (Directive Drop), raising ValidationError on bad input."""
+    """Safely applies live rule updates."""
+    if not changes:
+        return RULES
+    updated_values = RULES.model_dump()
     for key, value in changes.items():
-        #hasattr(a,b) checks whether key b is present in a
-        if not hasattr(RULES, key):
+        if key not in updated_values:
             raise ValueError(f"Unknown rule '{key}'.")
-        #setattr(a,b,c) sets a.b=c
+
+        updated_values[key] = value
+    # Validate all changes together before modifying live RULES.
+    validated_rules = RulebookConfig(**updated_values)
+    # Apply only after complete validation succeeds.
+    for key, value in validated_rules.model_dump().items():
         setattr(RULES, key, value)
+        
     return RULES
 
 
@@ -62,7 +70,7 @@ LABSERVE OPERATIONAL RULEBOOK (LAW-ENFORCED)
 2. Item Clearance: {item_clearance_rule}
 3. Bay Clearance: {bay_clearance_rule}
 4. Chief's Sign-Off: Any purchase order exceeding ₹{RULES.chief_approval_threshold:.2f} requires explicit Chief approval before funds are deducted or stock is ordered.
-5. Budget Ceiling: Orders cannot exceed the requesting department's remaining allocated budget.
+5. Budget Ceiling: Orders cannot exceed the remaining centrally allocated budget.
 6. Borrow Limits: Operators may borrow at most {RULES.max_borrow_quantity} units of a borrowable item per request. Non-borrowable items must be purchased.
 7. Bay Availability: {maintenance_bay_rule} Double-booking the same bay and time slot is strictly prohibited.
 """.strip()

@@ -5,7 +5,7 @@ import sys
 
 from mcp.server.fastmcp import FastMCP
 
-from database import close_db_pool, create_tables, get_db_pool
+from database import get_db_pool,close_db_pool
 from rules import get_rulebook_text
 from tools.bookings import bay_booking, borrow_return
 from tools.compliance import budget_check, operator_clearance_check
@@ -55,7 +55,6 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[None]:
     
     try:
         await get_db_pool()
-        await create_tables()
         yield
     finally:
         logger.info("Shutting down LabServe MCP Server and closing database pool...")
