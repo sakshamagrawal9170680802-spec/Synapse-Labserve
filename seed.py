@@ -43,25 +43,6 @@ async def seed_demo_data() -> None:
     """Create deterministic demo records without destructive resets."""
     load_dotenv()
 
-    # Read and validate credentials before opening the database or writing data.
-    operator_passwords = {
-        operator_id: _hash_password(
-            _required_seed_password(env_name), env_name
-        )
-        for operator_id, env_name in (
-            ("OP-101", "LABSERVE_OP_101_PASSWORD"),
-            ("OP-202", "LABSERVE_OP_202_PASSWORD"),
-            ("OP-900", "LABSERVE_OP_900_PASSWORD"),
-        )
-    }
-    chief_username = os.getenv("LABSERVE_CHIEF_USERNAME", "").strip()
-    chief_password = _required_seed_password("LABSERVE_CHIEF_PASSWORD")
-    if not chief_username:
-        raise RuntimeError("LABSERVE_CHIEF_USERNAME must not be empty.")
-    chief_password_hash = _hash_password(
-        chief_password, "LABSERVE_CHIEF_PASSWORD"
-    )
-
     try:
         await create_tables()
         # This project-level initializer inserts only the initial central budget
@@ -71,18 +52,29 @@ async def seed_demo_data() -> None:
 
         async with pool.acquire() as conn:
             async with conn.transaction():
-                operators = [
-                    ("OP-101", operator_passwords["OP-101"], "Rohan Verma", 1, True),
-                    ("OP-202", operator_passwords["OP-202"], "Meera Nair", 3, True),
-                    (
-                        "OP-900",
-                        operator_passwords["OP-900"],
-                        "Chief Viktor Vance",
-                        5,
-                        True,
-                    ),
-                    ("OP-404", None, "Karan Roy", 2, False),
-                ]
+                # Existing credentials are preserved. Ask for seed passwords
+                # only when an active demo operator still needs provisioning.
+                operator_specs = (
+                    ("OP-101", "Rohan Verma", 1, True, "LABSERVE_OP_101_PASSWORD"),
+                    ("OP-202", "Meera Nair", 3, True, "LABSERVE_OP_202_PASSWORD"),
+                    ("OP-900", "Chief Viktor Vance", 5, True, "LABSERVE_OP_900_PASSWORD"),
+                    ("OP-404", "Karan Roy", 2, False, None),
+                )
+                operators = []
+                for operator_id, name, clearance, active, password_env in operator_specs:
+                    password_hash = await conn.fetchval(
+                        "SELECT password_hash FROM operators WHERE operator_id = $1",
+                        operator_id,
+                    )
+                    if active and not password_hash:
+                        assert password_env is not None
+                        password_hash = _hash_password(
+                            _required_seed_password(password_env), password_env
+                        )
+                    operators.append(
+                        (operator_id, password_hash, name, clearance, active)
+                    )
+
                 await conn.executemany(
                     """
                     INSERT INTO operators (
@@ -130,16 +122,32 @@ async def seed_demo_data() -> None:
                     bays,
                 )
 
-                # Create the single Chief login if it is not already provisioned.
-                await conn.execute(
-                    """
-                    INSERT INTO chief_account (chief_id, username, password_hash)
-                    VALUES (1, $1, $2)
-                    ON CONFLICT (chief_id) DO NOTHING
-                    """,
-                    chief_username,
-                    chief_password_hash,
+                # Provision the Chief only on first setup. Existing credentials
+                # are never rotated as a side effect of rerunning the seed.
+                chief_exists = await conn.fetchval(
+                    "SELECT 1 FROM chief_account WHERE chief_id = 1"
                 )
+                if not chief_exists:
+                    chief_username = os.getenv("LABSERVE_CHIEF_USERNAME", "").strip()
+                    if not chief_username:
+                        raise RuntimeError(
+                            "Set LABSERVE_CHIEF_USERNAME before the first seed."
+                        )
+                    chief_password = _required_seed_password(
+                        "LABSERVE_CHIEF_PASSWORD"
+                    )
+                    chief_password_hash = _hash_password(
+                        chief_password, "LABSERVE_CHIEF_PASSWORD"
+                    )
+                    await conn.execute(
+                        """
+                        INSERT INTO chief_account (chief_id, username, password_hash)
+                        VALUES (1, $1, $2)
+                        ON CONFLICT (chief_id) DO NOTHING
+                        """,
+                        chief_username,
+                        chief_password_hash,
+                    )
 
                 # A stable, future booking makes overlap behavior easy to demo.
                 start_time = datetime(2049, 11, 18, 10, 0, tzinfo=timezone.utc)

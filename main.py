@@ -375,10 +375,18 @@ async def chat(
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
     thread_id = str(uuid.uuid4())
+    planner_request = (
+        f"Server-verified authenticated operator ID: {account['operator_id']}\n"
+        "Use this operator ID in operator-scoped tool arguments.\n"
+        f"User request:\n{message}"
+    )
     initial_state = {
+        # LabServeState and executor_node require this authenticated identity.
+        # Do not accept it from the request body or the planner.
+        "operator_id": account["operator_id"],
         "thread_id": thread_id,
         "messages": [HumanMessage(content=message)],
-        "request_text": message,
+        "request_text": planner_request,
         "rulebook_text": "",
         "plan": None,
         "current_step_index": 0,
